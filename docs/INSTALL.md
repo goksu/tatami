@@ -95,3 +95,46 @@ path that does not change on every rebuild, for the reason above.
 
 `KeepAlive.SuccessfulExit = false` restarts tatami after a crash but not after
 `tatami quit`.
+
+## Remember floating windows at different desks
+
+Add `display-profiles on` to `~/.config/tatami/tatami.conf` and restart Tatami.
+New standard windows float by default in this mode. Explicit tiling rules still
+apply. Omit this directive or use `display-profiles off` for the usual tiling
+behavior. Existing session state can retain a window's mode across restarts.
+
+Arrange the windows once on each setup. Tatami saves the visible workspaces'
+floating window positions beside the config in `layout-*.profile`. The display
+identities in the filename are sorted, so rearranging displays or changing
+resolution keeps the same profile. Closing the laptop lid changes the set of
+displays and selects a separate profile. Two desks that report identical display
+identities share a profile.
+
+When a display disappears, windows without a saved position on the new setup
+fall back to the main display if their old display is gone. Positions and sizes
+scale with the usable area. A new desk has no preset app assignments. Move
+windows where you want them and let the layout settle before unplugging.
+
+In this mode Tatami tracks each window by its process and window ID, even if
+windows of one app have identical titles or overlap on different macOS Spaces.
+It skips automatic tab grouping. When restoring a display profile after an
+app relaunch, Tatami matches a saved window by app and nonempty title only
+when both layouts have a unique match. Profiles store title hashes and do
+not launch apps or reopen documents.
+
+For an app with a single resizable standard window, Tatami also remembers
+common grid placements across launches, even if the title changes. A left
+half on a 2560-point display becomes a left half on a 1728-point laptop.
+
+To keep a single-window app on the display macOS chooses during a reconnect,
+add a rule alongside `display-profiles on`. For example, this gives Slack a
+left-half default when it launches without a remembered tile.
+
+```conf
+rule bundle="com.tinyspeck.slackmacgap" : native-grid 1:2:0:0:1:1
+```
+
+The grid uses the same format as the `grid` command. A remembered tile takes
+priority at launch. On reconnect, Tatami reads the window's current display
+before restoring its size. macOS still selects the Space. The rule does not
+pin an app to a specific desktop or send it to an inactive Space.

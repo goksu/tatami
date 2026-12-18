@@ -15,6 +15,7 @@ const stdx = @import("stdx.zig");
 const geometry = @import("geometry.zig");
 const tree = @import("tree.zig");
 const command = @import("command.zig");
+const profiles = @import("profiles.zig");
 const config_module = @import("config.zig");
 
 const Rect = geometry.Rect;
@@ -169,7 +170,15 @@ pub const WindowMemory = struct {
     label: command.Label = .{},
 };
 
+pub const NativeFrame = struct { id: WindowId, frame: Rect };
+
 pub const Event = union(enum) {
+    display_layout: struct {
+        monitors: ?[]const MonitorInfo = null,
+        saved: *const profiles.Profile,
+        previous: ?*const profiles.Profile = null,
+        native: []const NativeFrame = &.{},
+    },
     monitors_changed: []const MonitorInfo,
     app_launched: AppInfo,
     app_terminated: i32,
@@ -180,7 +189,7 @@ pub const Event = union(enum) {
     /// The frame read back right after a set_frame effect was performed.
     window_frame_applied: struct { id: WindowId, frame: Rect },
     /// The window moved or resized without us asking.
-    window_frame_changed: struct { id: WindowId, frame: Rect, by_user: bool },
+    window_frame_changed: struct { id: WindowId, frame: Rect, by_user: bool, display_change: bool = false },
     window_title_changed: struct { id: WindowId, title: []const u8 },
     window_minimized: struct { id: WindowId, minimized: bool },
     window_fullscreen: struct { id: WindowId, fullscreen: bool },
@@ -338,6 +347,7 @@ fn text_keep(target: []u8, text: []const u8) u8 {
 }
 
 pub const App = struct {
+    standard_windows: enum { none, single, multiple } = .none,
     pid: i32 = 0,
     name: [name_max]u8 = undefined,
     name_len: u8 = 0,
@@ -409,6 +419,7 @@ pub const Engine = struct {
     forest: tree.Forest,
     windows: [windows_max]Window,
     apps: [apps_max]App,
+    tiles: profiles.Tiles,
     workspaces: [workspaces_max]Workspace,
     monitors: [monitors_max]Monitor,
     monitors_count: u32,
@@ -456,6 +467,7 @@ pub const Engine = struct {
 
     pub fn init(engine: *Engine, config: *const Config) void {
         engine.config = config.*;
+        engine.tiles = .{};
         engine.forest.init();
         for (&engine.windows) |*window| window.* = .{};
         for (&engine.apps) |*app| app.* = .{};
@@ -486,12 +498,16 @@ pub const Engine = struct {
         engine.stats = .{};
     }
 
-    /// Swaps in a new configuration. Existing windows keep their mode; rules only apply to
-    /// windows that appear from now on.
+    /// Rules apply to new windows. Enabling profiles also splits inferred tab groups.
     pub fn config_replace(engine: *Engine, config: *const Config) void {
         engine.config = config.*;
         for (&engine.windows) |*window| {
-            if (window.id != 0) window.rules_applied = std.math.maxInt(u64);
+            if (window.id == 0) continue;
+            window.rules_applied = std.math.maxInt(u64);
+            if (config.display_profiles and window.tab_of != 0) {
+                window.mode = .floating;
+                engine.on_tab_changed(window.id, 0);
+            }
         }
     }
 
@@ -512,13 +528,17 @@ pub const Engine = struct {
         engine.stats.events += 1;
         switch (event) {
             .monitors_changed => |list| engine.on_monitors_changed(list),
+            .display_layout => |layout| {
+                if (layout.monitors) |list| engine.on_monitors_changed(list);
+                if (engine.monitors_count > 0) engine.restore_layout(layout.saved, layout.previous, layout.native);
+            },
             .app_launched => |info| engine.on_app_launched(info),
             .app_terminated => |pid| engine.on_app_terminated(pid),
             .app_unresponsive => |pid| engine.on_app_unresponsive(pid),
             .window_appeared => |info| engine.on_window_appeared(info),
             .window_destroyed => |id| engine.on_window_destroyed(id),
             .window_frame_applied => |e| engine.on_frame_applied(e.id, e.frame),
-            .window_frame_changed => |e| engine.on_frame_changed(e.id, e.frame, e.by_user),
+            .window_frame_changed => |e| engine.on_frame_changed(e.id, e.frame, e.by_user, e.display_change),
             .window_title_changed => |e| engine.on_title_changed(e.id, e.title),
             .window_minimized => |e| engine.on_minimized(e.id, e.minimized),
             .window_fullscreen => |e| engine.on_fullscreen(e.id, e.fullscreen),
@@ -720,6 +740,43 @@ pub const Engine = struct {
 
     // Monitors and workspaces.
 
+    fn restore_layout(engine: *Engine, saved: *const profiles.Profile, previous: ?*const profiles.Profile, native: []const NativeFrame) void {
+        for (&engine.windows) |*window| {
+            if (!profiles.eligible(window)) continue;
+            const prior = if (previous) |old| old.find(window) else null;
+            const display = engine.workspaces[window.workspace].display;
+            const connected = display_among(engine.monitors[0..engine.monitors_count], display);
+            if (prior == null and connected and !engine.workspace_visible(window.workspace)) continue;
+            const matched = saved.match(engine, window);
+            if (engine.native_grid(window) != null) {
+                var observed = window.actual;
+                for (native) |entry| {
+                    if (entry.id == window.id) observed = entry.frame;
+                }
+                if (engine.monitor_at(observed.center_x(), observed.center_y())) |index| {
+                    const target = engine.monitors[index];
+                    const slot = if (matched != null and matched.?.display == target.display) matched else prior;
+                    if (window.workspace != target.workspace) engine.window_move(window, target.workspace);
+                    window.float_rect = if (slot) |s| s.project(target.visible) orelse observed else observed;
+                    if (window.id == engine.focused_window) engine.focused_monitor_follow(window);
+                    continue;
+                }
+            }
+            const slot = matched orelse prior orelse {
+                if (!connected and !engine.workspace_visible(window.workspace)) {
+                    engine.window_move(window, engine.monitors[engine.main_monitor()].workspace);
+                }
+                continue;
+            };
+            const monitor = &engine.monitors[engine.monitor_by_display(slot.display)];
+            const frame = slot.project(monitor.visible) orelse continue;
+            if (window.workspace != monitor.workspace) engine.window_move(window, monitor.workspace);
+            window.float_rect = frame;
+            engine.float_rescue(window);
+            if (window.id == engine.focused_window) engine.focused_monitor_follow(window);
+        }
+    }
+
     fn on_monitors_changed(engine: *Engine, reported: []const MonitorInfo) void {
         // More displays than are followed: the ones past the limit are left alone.
         const list = reported[0..@min(reported.len, monitors_max)];
@@ -905,11 +962,7 @@ pub const Engine = struct {
         if (memory.side > 3) memory.side = 3;
         memory.ratio = std.math.clamp(memory.ratio, tree.ratio_min, tree.ratio_max);
         // A place that arithmetic could overflow on is no place.
-        const rect = memory.float_rect;
-        const far = 1 << 24;
-        const sized = rect.w > 0 and rect.h > 0 and rect.w < far and rect.h < far;
-        const near = rect.x > -far and rect.x < far and rect.y > -far and rect.y < far;
-        if (!sized or !near) memory.float_rect = Rect.zero;
+        if (!memory.float_rect.valid_memory()) memory.float_rect = Rect.zero;
         if (memory.sticky) memory.floating = true;
         if (memory.floating or memory.tab) memory.order = 0;
         if (!memory.floating) memory.auto_floated = false;
@@ -1461,7 +1514,7 @@ pub const Engine = struct {
             .pid = info.pid,
             .app = app,
             .workspace = if (memory) |known| known.workspace else engine.workspace_for(info),
-            .mode = if (tiles) .tiled else .floating,
+            .mode = if (tiles and !engine.config.display_profiles) .tiled else .floating,
             .kind = info.kind,
             .resizable = info.resizable,
             .minimized = info.minimized,
@@ -1471,7 +1524,8 @@ pub const Engine = struct {
             .appeared_ms = engine.now_ms,
         };
         window.title_set(info.title);
-        if (engine.window_find(info.tab_of)) |other| {
+        const peer = if (engine.config.display_profiles) null else engine.window_find(info.tab_of);
+        if (peer) |other| {
             if (other.pid == info.pid and other != window) {
                 const leader = engine.representative(other);
                 window.tab_of = leader.id;
@@ -1482,6 +1536,18 @@ pub const Engine = struct {
             engine.window_recall(window, known);
         } else {
             engine.window_place(window, info);
+        }
+        const owner = &engine.apps[app];
+        if (engine.config.display_profiles and tiles and owner.bundle_len > 0) {
+            owner.standard_windows = if (owner.standard_windows == .none) .single else .multiple;
+            const remembered = engine.tiles.take(profiles.app_key(owner)) orelse engine.native_grid(window);
+            if (remembered) |grid| {
+                if (owner.standard_windows == .single and !info.adopted and memory == null and
+                    profiles.eligible(window) and window.managed() and engine.workspace_visible(window.workspace))
+                {
+                    window.float_rect = profiles.cell(engine.workspace_rect(engine.workspace_monitor(window.workspace)), grid);
+                }
+            }
         }
         engine.membership_sync(window);
         // The OS already said that the keyboard is on this window, before we knew it.
@@ -1517,6 +1583,7 @@ pub const Engine = struct {
             engine.tab_promote(window);
         }
         if (memory.tab) {
+            if (engine.config.display_profiles) return engine.float_home(window);
             // A tab had nothing of its own. Alone now, it is a window like any other
             // on the workspace of the window it was a tab of.
             if (!engine.on_some_monitor(window.float_rect)) engine.float_rescue(window);
@@ -1601,6 +1668,13 @@ pub const Engine = struct {
 
     fn window_remove(engine: *Engine, window: *Window) void {
         assert(window.id != 0);
+        const owner = &engine.apps[window.app];
+        if (engine.config.display_profiles and owner.standard_windows == .single and window.resizable and
+            profiles.eligible(window) and engine.workspace_visible(window.workspace))
+        {
+            const area = engine.workspace_rect(engine.workspace_monitor(window.workspace));
+            if (profiles.tile(area, window.float_rect)) |g| engine.tiles.put(profiles.app_key(owner), g);
+        }
         const id = window.id;
         const workspace_index = window.workspace;
         const workspace = &engine.workspaces[workspace_index];
@@ -1914,20 +1988,30 @@ pub const Engine = struct {
 
     // Rules.
 
-    fn rules_apply(engine: *Engine, window: *Window, initial: bool) void {
+    fn rule_matches(engine: *const Engine, window: *const Window, rule: config_module.Rule) bool {
         const strings = &engine.config.strings;
+        const app = &engine.apps[window.app];
+        return (rule.app.len == 0 or stdx.contains_ignore_case(app.name_slice(), strings.get(rule.app))) and
+            (rule.bundle.len == 0 or std.mem.eql(u8, app.bundle_slice(), strings.get(rule.bundle))) and
+            (rule.title.len == 0 or stdx.contains_ignore_case(window.title_slice(), strings.get(rule.title)));
+    }
+
+    pub fn native_grid(engine: *const Engine, window: *const Window) ?command.Grid {
+        if (!engine.config.display_profiles or !profiles.eligible(window) or !window.managed() or
+            !window.resizable or engine.apps[window.app].standard_windows != .single) return null;
+        for (engine.config.rules[0..engine.config.rules_count]) |rule| {
+            if (rule.action == .native_grid and engine.rule_matches(window, rule)) return rule.action.native_grid;
+        }
+        return null;
+    }
+
+    fn rules_apply(engine: *Engine, window: *Window, initial: bool) void {
         for (engine.config.rules[0..engine.config.rules_count], 0..) |rule, index| {
             const bit = @as(u64, 1) << @as(u6, @intCast(index));
             if (window.rules_applied & bit != 0) continue;
             // Only title rules can start matching after the window appeared.
             if (!initial and rule.title.len == 0) continue;
-            const app = &engine.apps[window.app];
-            const name = strings.get(rule.app);
-            if (name.len > 0 and !stdx.contains_ignore_case(app.name_slice(), name)) continue;
-            const bundle = strings.get(rule.bundle);
-            if (bundle.len > 0 and !std.mem.eql(u8, app.bundle_slice(), bundle)) continue;
-            const title = strings.get(rule.title);
-            if (title.len > 0 and !stdx.contains_ignore_case(window.title_slice(), title)) continue;
+            if (!engine.rule_matches(window, rule)) continue;
             window.rules_applied |= bit;
             engine.rule_action(window, rule.action);
         }
@@ -1935,6 +2019,7 @@ pub const Engine = struct {
 
     fn rule_action(engine: *Engine, window: *Window, action: config_module.RuleAction) void {
         switch (action) {
+            .native_grid => {},
             .float => if (!window.mode_by_user) engine.mode_set(window, .floating),
             .tile => if (!window.mode_by_user) engine.mode_set(window, .tiled),
             .sticky => {
@@ -2058,6 +2143,7 @@ pub const Engine = struct {
     }
 
     fn on_tab_changed(engine: *Engine, id: WindowId, tab_of: WindowId) void {
+        if (engine.config.display_profiles and tab_of != 0) return;
         const window = engine.window_find(id) orelse return;
         var target: ?*Window = null;
         if (engine.window_find(tab_of)) |other| {
@@ -2161,7 +2247,7 @@ pub const Engine = struct {
         return true;
     }
 
-    fn on_frame_changed(engine: *Engine, id: WindowId, frame: Rect, by_user: bool) void {
+    fn on_frame_changed(engine: *Engine, id: WindowId, frame: Rect, by_user: bool, display_change: bool) void {
         const window = engine.window_find(id) orelse return;
         if (frame.eql(window.actual)) return; // The echo of a frame we set.
         window.actual = frame;
@@ -2170,6 +2256,11 @@ pub const Engine = struct {
             return;
         }
         if (frame.eql(window.desired) or window.frozen) return;
+        // During a replug the OS may have moved a window while we were not listening.
+        if (display_change and profiles.eligible(window)) {
+            window.desired_valid = false;
+            return;
+        }
         const visible = engine.workspace_visible(window.workspace);
         if (visible and window.zoom == .none and window.mode == .floating) {
             engine.float_adopt(window, frame);
@@ -3284,7 +3375,7 @@ pub const Engine = struct {
         if (window.mode != .floating or !window.managed()) return;
         const area = engine.workspace_rect(engine.workspace_monitor(window.workspace));
         window.zoom = .none;
-        window.float_rect = area.grid(grid.rows, grid.cols, grid.x, grid.y, grid.w, grid.h);
+        window.float_rect = profiles.cell(area, grid);
     }
 
     fn command_layout(engine: *Engine, layout: command.Layout) void {
@@ -3343,7 +3434,12 @@ pub const Engine = struct {
             const display = engine.monitors[engine.workspace_monitor(origin)].display;
             engine.workspaces[target].display = display;
         }
+        const grid = if (engine.config.display_profiles and profiles.eligible(window))
+            profiles.tile(engine.workspace_rect(engine.workspace_monitor(origin)), window.float_rect)
+        else
+            null;
         engine.window_move(window, target);
+        if (grid) |g| window.float_rect = profiles.cell(engine.workspace_rect(engine.workspace_monitor(target)), g);
         if (follow) {
             engine.workspaces[target].last_focus = window.id;
             engine.workspace_focus(target);

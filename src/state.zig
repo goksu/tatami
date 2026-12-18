@@ -31,6 +31,7 @@ const header = "tatami-state 3";
 pub const WindowMemory = engine_module.WindowMemory;
 
 pub const State = struct {
+    tiles: @import("profiles.zig").Tiles = .{},
     workspaces: [engine_module.workspaces_max]WorkspaceMemory = undefined,
     workspaces_count: u32 = 0,
     windows: [engine_module.windows_max]WindowMemory = undefined,
@@ -58,6 +59,10 @@ pub const State = struct {
 pub fn print(text: *stdx.Text, engine: *const Engine) void {
     if (engine.monitors_count == 0) return;
     text.append(header ++ "\n");
+    for (engine.tiles.entries[0..engine.tiles.count]) |entry| {
+        const g = entry.grid;
+        text.print("tile {d} {d}:{d}:{d}:{d}:{d}:{d}\n", .{ entry.app, g.rows, g.cols, g.x, g.y, g.w, g.h });
+    }
     var workspaces: [engine_module.workspaces_max]WorkspaceMemory = undefined;
     const workspaces_count = engine.workspaces_remember(&workspaces);
     for (workspaces[0..workspaces_count]) |workspace| record_print(text, "workspace", workspace);
@@ -70,7 +75,7 @@ pub fn window_print(text: *stdx.Text, window: WindowMemory) void {
     record_print(text, "window", window);
 }
 
-fn record_print(text: *stdx.Text, comptime word: []const u8, record: anytype) void {
+pub fn record_print(text: *stdx.Text, comptime word: []const u8, record: anytype) void {
     text.append(word);
     inline for (@typeInfo(@TypeOf(record)).@"struct".field_names) |name| {
         const field = @field(record, name);
@@ -85,6 +90,7 @@ fn record_print(text: *stdx.Text, comptime word: []const u8, record: anytype) vo
 }
 
 pub fn parse(bytes: []const u8, state: *State) void {
+    state.tiles.count = 0;
     state.workspaces_count = 0;
     state.windows_count = 0;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -100,7 +106,11 @@ pub fn parse(bytes: []const u8, state: *State) void {
 fn line_parse(line: []const u8, state: *State) void {
     var fields = std.mem.splitScalar(u8, line, ' ');
     const word = fields.next() orelse return;
-    if (std.mem.eql(u8, word, "workspace")) {
+    if (std.mem.eql(u8, word, "tile")) {
+        const app = number_parse(u64, &fields) orelse return;
+        const grid = command.parse_grid(fields.next() orelse return) catch return;
+        if (fields.next() == null) state.tiles.put(app, grid);
+    } else if (std.mem.eql(u8, word, "workspace")) {
         const workspace = record_parse(WorkspaceMemory, &fields) orelse return;
         if (workspace.workspace >= engine_module.workspaces_max) return;
         if (state.workspaces_count == state.workspaces.len) return;
@@ -118,7 +128,7 @@ fn line_parse(line: []const u8, state: *State) void {
 
 /// Every field of the record, each from the next word of the line, or nothing when a
 /// word is missing, is no such number, or is one too many.
-fn record_parse(comptime Record: type, fields: anytype) ?Record {
+pub fn record_parse(comptime Record: type, fields: anytype) ?Record {
     var record: Record = undefined;
     inline for (@typeInfo(Record).@"struct".field_names) |name| {
         const Field = @FieldType(Record, name);
@@ -233,6 +243,7 @@ test "the longest state there can be fits in the file" {
     var buffer: [bytes_max]u8 = undefined;
     var text = stdx.Text.init(&buffer);
     text.append(header ++ "\n");
+    for (0..engine_module.apps_max) |i| text.print("tile {d} 64:64:32:32:32:32\n", .{std.math.maxInt(u64) - i});
     const longest: [command.label_max]u8 = @splat('a');
     const label = Label.parse(&longest).?;
     const far = std.math.minInt(i32);

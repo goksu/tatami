@@ -40,6 +40,13 @@ pub const Rect = struct {
 
     pub const zero: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
 
+    pub fn valid_memory(rect: Rect) bool {
+        const far = 1 << 24;
+        const sized = rect.w > 0 and rect.h > 0 and rect.w < far and rect.h < far;
+        const near = rect.x > -far and rect.x < far and rect.y > -far and rect.y < far;
+        return sized and near;
+    }
+
     pub fn init(x: i32, y: i32, w: i32, h: i32) Rect {
         assert(w >= 0);
         assert(h >= 0);

@@ -48,6 +48,7 @@ pub const Binding = struct {
 };
 
 pub const RuleAction = union(enum) {
+    native_grid: command.Grid,
     float,
     tile,
     sticky,
@@ -183,6 +184,7 @@ const LineError = error{
     TooManyRules,
     BadGap,
     BadBorder,
+    BadDisplayProfiles,
     BadRule,
     BadAction,
     BadMode,
@@ -191,6 +193,7 @@ const LineError = error{
 } || command.ParseError;
 
 pub const Config = struct {
+    display_profiles: bool,
     gap_inner: i32,
     gap_outer: i32,
     gap_toggle: i32,
@@ -208,6 +211,7 @@ pub const Config = struct {
     strings: command.StringPool,
 
     pub fn init(config: *Config) void {
+        config.display_profiles = false;
         config.gap_inner = 0;
         config.gap_outer = 0;
         config.gap_toggle = 10;
@@ -332,6 +336,14 @@ pub const Config = struct {
         const space = std.mem.indexOfAny(u8, line, " \t") orelse return error.UnknownDirective;
         const directive = line[0..space];
         const rest = command.trim(line[space..]);
+        if (std.mem.eql(u8, directive, "display-profiles")) {
+            if (std.mem.eql(u8, rest, "on")) {
+                config.display_profiles = true;
+            } else if (std.mem.eql(u8, rest, "off")) {
+                config.display_profiles = false;
+            } else return error.BadDisplayProfiles;
+            return;
+        }
         if (std.mem.eql(u8, directive, "gap")) return config.load_gap(rest);
         if (std.mem.eql(u8, directive, "border")) return config.load_border(rest);
         if (std.mem.eql(u8, directive, "bind")) return config.load_binding(rest);
@@ -525,6 +537,8 @@ fn parse_action(text: []const u8) LineError!RuleAction {
     if (std.mem.eql(u8, text, "tile")) return .tile;
     if (std.mem.eql(u8, text, "sticky")) return .sticky;
     if (std.mem.eql(u8, text, "ignore")) return .ignore;
+    const native = "native-grid ";
+    if (std.mem.startsWith(u8, text, native)) return .{ .native_grid = try command.parse_grid(command.trim(text[native.len..])) };
     const prefix = "workspace ";
     if (std.mem.startsWith(u8, text, prefix)) {
         const value =

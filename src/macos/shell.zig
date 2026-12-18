@@ -13,6 +13,7 @@ const geometry = @import("../geometry.zig");
 const command = @import("../command.zig");
 const config_module = @import("../config.zig");
 const engine_module = @import("../engine.zig");
+const profiles = @import("../profiles.zig");
 const state_module = @import("../state.zig");
 
 const Ref = c.Ref;
@@ -545,7 +546,7 @@ fn focus_notify() void {
     const id = focused_window_id(true);
     if (id == 0) return;
     focus_left_check(id);
-    tabs_check(id);
+    if (!engine.config.display_profiles) tabs_check(id);
     dispatch(.{ .window_focused = id });
 }
 
@@ -636,7 +637,7 @@ fn window_discover(app: *ShellApp, element: Ref) Discovery {
         .resizable = ax.settable(element, ax.names.size),
         .minimized = app.hidden or ax.bool_get(element, ax.names.minimized),
         .fullscreen = own_fullscreen or ax.bool_get(element, ax.names.fullscreen),
-        .tab_of = tab_leader(app.pid, id, frame),
+        .tab_of = if (engine.config.display_profiles) 0 else tab_leader(app.pid, id, frame),
         .adopted = app.adopted,
         .workspace = if (app.adopted) left.window_find(id, app.pid) else null,
     } });
@@ -749,12 +750,16 @@ fn frames_resync() void {
         const pid = window.pid;
         if (pid == hung_pid) continue;
         const timeouts = ax.timeouts;
-        frame_report(window, false);
+        frame_read(window, false, engine.config.display_profiles);
         if (ax.timeouts != timeouts) hung_pid = pid;
     }
 }
 
 fn frame_report(window: *ShellWindow, by_user: bool) void {
+    frame_read(window, by_user, false);
+}
+
+fn frame_read(window: *ShellWindow, by_user: bool, display_change: bool) void {
     const id = window.id;
     const frame = ax.frame_get(window.element) catch |err| {
         if (err == error.Invalid and !ax.screen_locked()) {
@@ -799,7 +804,7 @@ fn frame_report(window: *ShellWindow, by_user: bool) void {
             window.fullscreen_probe_at_ms = 0;
         }
     }
-    dispatch(.{ .window_frame_changed = .{ .id = id, .frame = frame, .by_user = by_user } });
+    dispatch(.{ .window_frame_changed = .{ .id = id, .frame = frame, .by_user = by_user, .display_change = display_change } });
 }
 
 /// Whether the window says it is in native fullscreen. An application that does not
@@ -1128,6 +1133,9 @@ fn apps_adopt() void {
     adopting = true;
     dispatch(.{ .adoption = .begin });
     for (pids[0..pids_count]) |pid| app_add(pid);
+    if (engine.config.display_profiles and monitors_seen_count > 0) {
+        dispatch(.{ .display_layout = .{ .saved = &saved_layout } });
+    }
     dispatch(.{ .adoption = .end });
     adopting = false;
 }
@@ -1248,10 +1256,36 @@ fn monitors_refresh() void {
         monitors_recheck_at_ms = c.now_ms() + usable_recheck_ms;
     }
     if (same) return;
+    if (engine.config.display_profiles) {
+        if (monitors_seen_count > 0) {
+            previous_layout.capture(&engine);
+            layout_save(&previous_layout);
+        }
+        if (count > 0) layout_load(list[0..count]);
+    }
     monitors_seen = list;
     monitors_seen_count = count;
     log("monitors: {d}", .{count});
-    dispatch(.{ .monitors_changed = list[0..count] });
+    if (engine.config.display_profiles and count > 0) {
+        // Sample macOS placement before the first frame write can undo a Space migration.
+        var native: [engine_module.windows_max]engine_module.NativeFrame = undefined;
+        var n: usize = 0;
+        for (&engine.windows) |*window| {
+            if (engine.native_grid(window) == null) continue;
+            const tracked = window_find(window.id) orelse continue;
+            const frame = ax.frame_get(tracked.element) catch continue;
+            native[n] = .{ .id = window.id, .frame = frame };
+            n += 1;
+        }
+        dispatch(.{ .display_layout = .{
+            .native = native[0..n],
+            .monitors = list[0..count],
+            .saved = &saved_layout,
+            .previous = &previous_layout,
+        } });
+    } else {
+        dispatch(.{ .monitors_changed = list[0..count] });
+    }
 }
 
 /// The Dock or the menu bar changed, or the screen was unlocked. None of these is a
@@ -1303,7 +1337,8 @@ fn display_changed(display: c.CGDirectDisplayID, flags: u32, info: ?*anyopaque) 
     _ = info;
     // Reconfiguration arrives as a burst of callbacks; act once it has gone quiet.
     monitors_force = true;
-    monitors_dirty_at_ms = c.now_ms() + monitors_debounce_ms;
+    const delay = if (engine.config.display_profiles) usable_recheck_ms else monitors_debounce_ms;
+    monitors_dirty_at_ms = c.now_ms() + delay;
     timer_rearm();
 }
 
@@ -1467,7 +1502,7 @@ fn timer_fired(fired: Ref, info: ?*anyopaque) callconv(.c) void {
         monitors_dirty_at_ms = 0;
         monitors_refresh();
         // Frames were not listened to meanwhile, and AppKit may yet correct itself.
-        frames_resync();
+        if (engine.monitors_count > 0) frames_resync();
         monitors_recheck_at_ms = now + usable_recheck_ms;
     } else if (monitors_recheck_at_ms != 0 and monitors_recheck_at_ms <= now) {
         monitors_recheck_at_ms = if (monitors_recheck_again) now + usable_recheck_ms else 0;
@@ -1705,6 +1740,55 @@ fn secure_input_check() void {
 
 // What the manager knew is kept in a small file, so that a restart changes nothing.
 
+var previous_layout: profiles.Profile = .{};
+var saved_layout: profiles.Profile = .{};
+
+fn layout_path(buffer: []u8, list: []const engine_module.MonitorInfo, suffix: []const u8) ?[*:0]const u8 {
+    var config_buffer: [1024]u8 = undefined;
+    const path = std.mem.span(config_path(&config_buffer) orelse return null);
+    var text = stdx.Text.init(buffer);
+    text.append(path[0 .. path.len - "tatami.conf".len]);
+    profiles.filename(&text, list);
+    text.append(suffix);
+    text.append("\x00");
+    if (text.truncated) return null;
+    return @ptrCast(buffer.ptr);
+}
+
+fn layout_load(list: []const engine_module.MonitorInfo) void {
+    saved_layout.count = 0;
+    var buffer: [1024]u8 = undefined;
+    const path = layout_path(&buffer, list, "") orelse return;
+    const fd = c.open(path, c.o_nofollow | c.o_nonblock);
+    if (fd < 0) return;
+    defer _ = c.close(fd);
+    var bytes: [state_module.bytes_max]u8 = undefined;
+    var len: usize = 0;
+    while (len < bytes.len) {
+        const got = c.read(fd, bytes[len..].ptr, bytes.len - len);
+        if (got <= 0) break;
+        len += @intCast(got);
+    }
+    if (!saved_layout.parse(bytes[0..len])) {
+        std.debug.print("tatami: invalid display profile {s}\n", .{std.mem.span(path)});
+    }
+}
+
+fn layout_save(layout: *const profiles.Profile) void {
+    if (layout.count == 0 or monitors_seen_count == 0 or ax.screen_locked()) return;
+    const list = monitors_seen[0..monitors_seen_count];
+    var buffer: [1024]u8 = undefined;
+    var draft_buffer: [1024]u8 = undefined;
+    const path = layout_path(&buffer, list, "") orelse return;
+    const draft = layout_path(&draft_buffer, list, ".new") orelse return;
+    var bytes: [state_module.bytes_max]u8 = undefined;
+    var text = stdx.Text.init(&bytes);
+    layout.print(&text);
+    if (text.truncated or !replace_file(path, draft, text.slice())) {
+        std.debug.print("tatami: cannot save display profile {s}\n", .{std.mem.span(path)});
+    }
+}
+
 fn state_path(buffer: []u8, suffix: []const u8) [*:0]const u8 {
     var text = stdx.Text.init(buffer);
     text.print("/tmp/tatami-{d}.state{s}\x00", .{ c.getuid(), suffix });
@@ -1715,6 +1799,11 @@ fn state_path(buffer: []u8, suffix: []const u8) [*:0]const u8 {
 /// Writes the state file when its content changed. It is replaced in one step, so that a
 /// reader never sees half of it.
 fn state_write() void {
+    if (engine.config.display_profiles and !monitors_guessed and monitors_dirty_at_ms == 0 and monitors_seen_count > 0) {
+        var current: profiles.Profile = .{};
+        current.capture(&engine);
+        layout_save(&current);
+    }
     state_dirty_at_ms = 0;
     state_revision = engine.revision;
     var bytes: [state_module.bytes_max]u8 = undefined;
@@ -1733,18 +1822,23 @@ fn state_write() void {
     var draft_buffer: [64]u8 = undefined;
     const path = state_path(&path_buffer, "");
     const draft = state_path(&draft_buffer, ".new");
+    if (!replace_file(path, draft, content)) return;
+    @memcpy(state_written[0..content.len], content);
+    state_written_len = content.len;
+}
+
+fn replace_file(path: [*:0]const u8, draft: [*:0]const u8, content: []const u8) bool {
     _ = c.unlink(draft);
     const flags = c.o_wronly | c.o_creat | c.o_excl | c.o_nofollow;
     const fd = c.open(draft, flags, @as(c_int, 0o600));
-    if (fd < 0) return;
+    if (fd < 0) return false;
     const wrote = c.write(fd, content.ptr, content.len);
     _ = c.close(fd);
     if (wrote != @as(isize, @intCast(content.len)) or c.rename(draft, path) != 0) {
         _ = c.unlink(draft);
-        return;
+        return false;
     }
-    @memcpy(state_written[0..content.len], content);
-    state_written_len = content.len;
+    return true;
 }
 
 /// Reads what the tatami that ran before this one left behind, and tells the engine
@@ -1765,6 +1859,7 @@ fn state_read() void {
         len += @intCast(got);
     }
     state_module.parse(bytes[0..len], &left);
+    if (engine.config.display_profiles) engine.tiles = left.tiles;
     log("state: {d} workspaces, {d} windows", .{ left.workspaces_count, left.windows_count });
     // The windows first: a workspace that windows were left on is then not taken for
     // an empty one when the displays are given theirs.

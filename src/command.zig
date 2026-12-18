@@ -341,7 +341,7 @@ fn parse_move(words: *const Words, allow_new: bool) ParseError!Move {
     return move;
 }
 
-fn parse_grid(word: []const u8) ParseError!Grid {
+pub fn parse_grid(word: []const u8) ParseError!Grid {
     var values: [6]u8 = undefined;
     var count: u32 = 0;
     var parts = std.mem.splitScalar(u8, word, ':');
