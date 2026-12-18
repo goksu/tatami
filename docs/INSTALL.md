@@ -138,3 +138,16 @@ The grid uses the same format as the `grid` command. A remembered tile takes
 priority at launch. On reconnect, Tatami reads the window's current display
 before restoring its size. macOS still selects the Space. The rule does not
 pin an app to a specific desktop or send it to an inactive Space.
+
+### Example shortcuts for multiple displays
+
+[The example configuration](../examples/display-profiles/tatami.conf) includes
+the Slack rule and shortcuts for halves, quarters and thirds. Copy
+[snap.py](../examples/display-profiles/snap.py) to `~/.config/tatami/snap.py`
+and merge the bindings you want into `~/.config/tatami/tatami.conf`. The
+left and right shortcuts use `/usr/bin/python3` and the standard library.
+
+Press Control-Option-Left or Control-Option-Right to snap the focused window
+to that half. Press the same shortcut again to send it to the adjacent
+display and snap it to the opposite edge. Control-Option-Command-Left and
+Control-Option-Command-Right move the window between displays directly.
